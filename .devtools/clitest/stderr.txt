@@ -1,0 +1,1 @@
+cbor2-tool: verify_item callback returned False; only a return value of True permits the item to be decoded

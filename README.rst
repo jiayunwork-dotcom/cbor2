@@ -108,6 +108,39 @@ CBOR data items concatenated into a sequence can be decoded also::
     [3, 4]
     [5, 6]
 
+A concatenated sequence can be authenticated item by item against a trusted
+JSON manifest of SHA-256 digests (each a 64-character lowercase hexadecimal
+string, in item order).  Each item's raw bytes are verified before it is
+decoded and printed as JSON; a malformed manifest, a digest mismatch, an item
+count mismatch or truncated input makes the tool exit with status 1 while
+output already produced for earlier items is retained::
+
+    $ python -m cbor2.tool --sequence --verify-sha256 manifest.json messages.cbor
+    1
+    [2, 3]
+
+The same per-item verification is available from the pure-Python decoder via
+the ``verify_item`` callback (called once with the raw bytes of each complete
+top-level item; decoding proceeds only when it returns ``True``) and the
+``max_item_bytes`` size limit (default ``1048576``; a positive ``int``,
+booleans excluded)::
+
+    from cbor2 import CBORDecoder, loads
+
+    def check(raw: bytes) -> bool:
+        return verify_signature(raw)
+
+    decoder = CBORDecoder(fp, verify_item=check, max_item_bytes=1 << 20)
+    while True:
+        try:
+            message = decoder.decode()
+        except EOFError:
+            break
+
+    obj = loads(data, verify_item=check)
+
+Passing ``verify_item=None`` (or omitting it) preserves the original behavior.
+
 Multiple files can also be sent to a single output file::
 
     $ cbor2 -o all_files.json file1.cbor file2.cbor ... fileN.cbor

@@ -11,6 +11,7 @@ from typing import IO, TYPE_CHECKING, Any, TypeVar, cast, overload
 
 from ._types import (
     CBORDecodeEOF,
+    CBORDecodeError,
     CBORDecodeValueError,
     CBORSimpleValue,
     CBORTag,
@@ -29,10 +30,185 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 
+#: Default maximum size (in bytes) of a single CBOR item when item verification
+#: is enabled.
+DEFAULT_MAX_ITEM_BYTES = 1024 * 1024
+
+#: Maximum number of bytes requested from the underlying stream in a single
+#: ``read()`` call while framing an item.
+_FRAMER_READ_CHUNK = 65536
+
 timestamp_re = re.compile(
     r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)" r"(?:\.(\d{1,6})\d*)?(?:Z|([+-])(\d\d):(\d\d))$"
 )
 incremental_utf8_decoder = getincrementaldecoder("utf-8")
+
+
+class _VerifiedItemFramer:
+    """
+    Frame exactly one top-level CBOR item from a binary stream.
+
+    The framer walks the CBOR grammar (header information bytes, definite and
+    indefinite lengths, chunk boundaries and break markers) to determine the
+    exact extent of one item.  Every byte read from the stream is recorded in
+    :attr:`raw`, so the caller can hand the original item bytes to the
+    ``verify_item`` callback.
+
+    Only the stream's ``read`` method is used.  Reads that return fewer bytes
+    than requested are filled in a loop rather than being treated as end of
+    stream, which makes the framer work with blocking binary streams whose
+    ``read()`` may return short reads.  Reads are always bounded by the number
+    of bytes the current structural unit still needs, so bytes belonging to
+    the next top-level item are never consumed.
+    """
+
+    __slots__ = ("_read", "raw", "max_item_bytes")
+
+    def __init__(self, read: Callable[[int], bytes], max_item_bytes: int) -> None:
+        self._read = read
+        self.raw = bytearray()
+        self.max_item_bytes = max_item_bytes
+
+    def read_exact(self, amount: int) -> bytes:
+        """Read exactly ``amount`` bytes and append them to :attr:`raw`."""
+        result = bytearray()
+        while len(result) < amount:
+            wanted = min(amount - len(result), _FRAMER_READ_CHUNK)
+            chunk = self._read(wanted)
+            if not chunk:
+                raise CBORDecodeError(
+                    f"truncated CBOR item (expected {amount} bytes for the current "
+                    f"structural element, got {len(result)})"
+                )
+
+            result.extend(chunk)
+            self.raw.extend(chunk)
+            if len(self.raw) > self.max_item_bytes:
+                raise CBORDecodeError(
+                    f"CBOR item exceeds the maximum allowed size of {self.max_item_bytes} bytes"
+                )
+
+        return bytes(result)
+
+    def read_length(self, subtype: int) -> int | None:
+        """Decode a length/information value; ``None`` means indefinite (0x1f)."""
+        if subtype < 24:
+            return subtype
+        elif subtype == 24:
+            return self.read_exact(1)[0]
+        elif subtype == 25:
+            return cast(int, struct.unpack(">H", self.read_exact(2))[0])
+        elif subtype == 26:
+            return cast(int, struct.unpack(">L", self.read_exact(4))[0])
+        elif subtype == 27:
+            return cast(int, struct.unpack(">Q", self.read_exact(8))[0])
+        elif subtype == 31:
+            return None
+        else:
+            raise CBORDecodeValueError(f"unknown unsigned integer subtype 0x{subtype:x}")
+
+    def frame(self) -> bytes:
+        """Frame one complete top-level item and return its raw bytes."""
+        initial_byte = self._read(1)
+        if not initial_byte:
+            # Clean end of stream exactly at an item boundary.
+            raise CBORDecodeEOF(
+                "premature end of stream (expected to read 1 bytes, got 0 instead)"
+            )
+
+        self.raw.extend(initial_byte)
+        if len(self.raw) > self.max_item_bytes:
+            raise CBORDecodeError(
+                f"CBOR item exceeds the maximum allowed size of {self.max_item_bytes} bytes"
+            )
+
+        self._frame_initial(initial_byte[0])
+        return bytes(self.raw)
+
+    def _frame_nested(self) -> None:
+        """Frame one item that is part of the current top-level item."""
+        initial_byte = self.read_exact(1)[0]
+        self._frame_initial(initial_byte)
+
+    def _frame_initial(self, initial_byte: int) -> None:
+        major_type = initial_byte >> 5
+        subtype = initial_byte & 31
+
+        if major_type in (0, 1):
+            # Unsigned / negative integer: the information bytes encode the
+            # value itself (plus any extended length bytes in the header).
+            self.read_length(subtype)
+        elif major_type in (2, 3):
+            length = self.read_length(subtype)
+            if length is None:
+                self._frame_indefinite_chunks(major_type)
+            else:
+                self.read_exact(length)
+        elif major_type == 4:
+            length = self.read_length(subtype)
+            if length is None:
+                while True:
+                    next_initial = self.read_exact(1)[0]
+                    if next_initial == 0xFF:
+                        break
+                    self._frame_initial(next_initial)
+            else:
+                for _ in range(length):
+                    self._frame_nested()
+        elif major_type == 5:
+            length = self.read_length(subtype)
+            if length is None:
+                while True:
+                    key_initial = self.read_exact(1)[0]
+                    if key_initial == 0xFF:
+                        break
+                    self._frame_initial(key_initial)  # key
+                    self._frame_nested()  # value
+            else:
+                for _ in range(length):
+                    self._frame_nested()  # key
+                    self._frame_nested()  # value
+        elif major_type == 6:
+            # Semantic tag: the tag number is part of the header and the
+            # tagged content is a full item.
+            self.read_length(subtype)
+            self._frame_nested()
+        else:
+            self._frame_special(subtype)
+
+    def _frame_indefinite_chunks(self, major_type: int) -> None:
+        expected_name = "bytestring" if major_type == 2 else "string"
+        while True:
+            chunk_initial = self.read_exact(1)[0]
+            if chunk_initial == 0xFF:
+                break
+            elif chunk_initial >> 5 != major_type or (chunk_initial & 31) == 31:
+                raise CBORDecodeValueError(
+                    f"non-{expected_name} found in indefinite length {expected_name}"
+                )
+
+            self._frame_initial(chunk_initial)
+
+    def _frame_special(self, subtype: int) -> None:
+        if subtype < 24:
+            # Simple values 0..23, false/true/null/undefined.
+            return
+        elif subtype == 24:
+            self.read_exact(1)
+        elif subtype == 25:
+            self.read_exact(2)
+        elif subtype == 26:
+            self.read_exact(4)
+        elif subtype == 27:
+            self.read_exact(8)
+        elif subtype == 31:
+            # The break marker is only legal as the terminator of an
+            # indefinite-length container, never as a standalone item.
+            raise CBORDecodeError(
+                "unexpected CBOR break marker (0xff) outside of an indefinite-length item"
+            )
+        else:
+            raise CBORDecodeValueError(f"Undefined Reserved major type 7 subtype 0x{subtype:x}")
 
 
 class CBORDecoder:
@@ -59,6 +235,8 @@ class CBORDecoder:
         "_immutable",
         "_str_errors",
         "_stringref_namespace",
+        "_verify_item",
+        "_max_item_bytes",
     )
 
     _fp: IO[bytes]
@@ -70,6 +248,8 @@ class CBORDecoder:
         tag_hook: Callable[[CBORDecoder, CBORTag], Any] | None = None,
         object_hook: Callable[[CBORDecoder, dict[Any, Any]], Any] | None = None,
         str_errors: Literal["strict", "error", "replace"] = "strict",
+        verify_item: Callable[[bytes], Any] | None = None,
+        max_item_bytes: int = DEFAULT_MAX_ITEM_BYTES,
     ):
         """
         :param fp:
@@ -88,14 +268,41 @@ class CBORDecoder:
         :param str_errors:
             determines how to handle unicode decoding errors (see the `Error Handlers`_
             section in the standard library documentation for details)
+        :param verify_item:
+            optional callable invoked once with the raw bytes of each complete
+            top-level item, before any tag/object hooks or value decoding run.
+            The item is only decoded when the callback returns ``True``; any
+            other return value raises :class:`CBORDecodeValueError`. Exceptions
+            raised by the callback propagate unchanged. When omitted or
+            ``None``, decoding behaves exactly as before.
+        :param max_item_bytes:
+            maximum allowed size in bytes of a single top-level item when
+            ``verify_item`` is enabled (defaults to 1 MiB). Must be a positive
+            ``int``; booleans are not accepted. Items larger than this raise
+            :class:`CBORDecodeError` and the verification callback is not called.
 
         .. _Error Handlers: https://docs.python.org/3/library/codecs.html#error-handlers
 
         """
+        if verify_item is not None:
+            if not callable(verify_item):
+                raise ValueError("verify_item must be None or a callable")
+            if (
+                isinstance(max_item_bytes, bool)
+                or not isinstance(max_item_bytes, int)
+                or max_item_bytes <= 0
+            ):
+                raise ValueError(
+                    "max_item_bytes must be a positive integer (boolean values are "
+                    "not accepted)"
+                )
+
         self.fp = fp
         self.tag_hook = tag_hook
         self.object_hook = object_hook
         self.str_errors = str_errors
+        self._verify_item = verify_item
+        self._max_item_bytes = max_item_bytes
         self._share_index: int | None = None
         self._shareables: list[object] = []
         self._stringref_namespace: list[str | bytes] | None = None
@@ -160,6 +367,16 @@ class CBORDecoder:
                 f"invalid str_errors value {value!r} (must be one of 'strict', "
                 "'error', or 'replace')"
             )
+
+    @property
+    def verify_item(self) -> Callable[[bytes], Any] | None:
+        """Callback invoked with the raw bytes of each top-level item before decoding."""
+        return self._verify_item
+
+    @property
+    def max_item_bytes(self) -> int:
+        """Maximum accepted size of a verified top-level item in bytes."""
+        return self._max_item_bytes
 
     def set_shareable(self, value: T) -> T:
         """
@@ -229,9 +446,60 @@ class CBORDecoder:
         """
         Decode the next value from the stream.
 
+        When a ``verify_item`` callback was supplied, the next complete CBOR
+        item is first framed from the stream and its raw bytes are passed to
+        the callback exactly once.  Decoding (and thus any tag/object hooks)
+        only proceeds if the callback returns ``True``.
+
         :raises CBORDecodeError: if there is any problem decoding the stream
+        :raises CBORDecodeValueError: if the verification callback does not
+            return ``True``
         """
-        return self._decode()
+        if self._verify_item is None:
+            return self._decode()
+
+        return self._decode_verified_item()
+
+    def _decode_verified_item(self, *, require_exhausted: bool = False) -> object:
+        """
+        Frame one item, verify its raw bytes and decode the verified bytes.
+
+        :param require_exhausted:
+            when ``True`` (used by :func:`loads`), any byte left in the
+            underlying stream after the framed item is an error. The check
+            callback is not invoked in that case.
+        """
+        framer = _VerifiedItemFramer(self._fp_read, self._max_item_bytes)
+        raw = framer.frame()
+
+        if require_exhausted and self._fp_read(1):
+            raise CBORDecodeError("extra bytes found after the single CBOR item")
+
+        verify_item = self._verify_item
+        assert verify_item is not None
+        verdict = verify_item(raw)
+        if verdict is not True:
+            raise CBORDecodeValueError(
+                f"verify_item callback returned {verdict!r}; only a return value "
+                "of True permits the item to be decoded"
+            )
+
+        # Top-level items are independent authentication units.  Reset the
+        # shared-reference and string-reference registries so that references
+        # cannot link two different top-level items; the registries are still
+        # shared with any decode_from_bytes() call made from a tag hook while
+        # this item is being decoded.
+        self._shareables = []
+        self._stringref_namespace = None
+
+        old_fp = self.fp
+        item_fp = BytesIO(raw)
+        self.fp = item_fp
+        try:
+            return self._decode()
+        finally:
+            self.fp = old_fp
+            item_fp.close()
 
     def decode_from_bytes(self, buf: bytes) -> object:
         """
@@ -805,6 +1073,8 @@ def loads(
     tag_hook: Callable[[CBORDecoder, CBORTag], Any] | None = None,
     object_hook: Callable[[CBORDecoder, dict[Any, Any]], Any] | None = None,
     str_errors: Literal["strict", "error", "replace"] = "strict",
+    verify_item: Callable[[bytes], Any] | None = None,
+    max_item_bytes: int = DEFAULT_MAX_ITEM_BYTES,
 ) -> Any:
     """
     Deserialize an object from a bytestring.
@@ -823,6 +1093,14 @@ def loads(
     :param str_errors:
         determines how to handle unicode decoding errors (see the `Error Handlers`_
         section in the standard library documentation for details)
+    :param verify_item:
+        optional callable invoked once with the raw bytes of the complete item
+        before decoding. The input must contain exactly one CBOR item (any
+        trailing bytes cause :class:`CBORDecodeError` without calling the
+        callback) and the callback must return ``True`` for decoding to proceed.
+    :param max_item_bytes:
+        maximum allowed item size in bytes when ``verify_item`` is enabled
+        (defaults to 1 MiB); must be a positive ``int`` (booleans are rejected)
     :return:
         the deserialized object
 
@@ -830,9 +1108,18 @@ def loads(
 
     """
     with BytesIO(s) as fp:
-        return CBORDecoder(
-            fp, tag_hook=tag_hook, object_hook=object_hook, str_errors=str_errors
-        ).decode()
+        decoder = CBORDecoder(
+            fp,
+            tag_hook=tag_hook,
+            object_hook=object_hook,
+            str_errors=str_errors,
+            verify_item=verify_item,
+            max_item_bytes=max_item_bytes,
+        )
+        if verify_item is None:
+            return decoder.decode()
+
+        return decoder._decode_verified_item(require_exhausted=True)
 
 
 def load(
